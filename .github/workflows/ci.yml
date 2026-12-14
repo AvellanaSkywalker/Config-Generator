@@ -1,0 +1,54 @@
+name: Validar configuración
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  render:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        environment: [dev, staging, prod]
+    env:
+      TARGET: ${{ matrix.environment }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: bash render.sh "$TARGET"
+      - name: Validar las salidas contra el ambiente
+        run: |
+          /usr/bin/python3 - <<'PY'
+          import os
+          from pathlib import Path
+          import yaml
+
+          env = os.environ["TARGET"]
+          def properties(path):
+              return dict(line.split("=", 1) for line in path.read_text().splitlines()
+                          if line.strip() and not line.startswith("#"))
+
+          source = properties(Path("envs") / f"{env}.properties")
+          out = Path("build") / env
+          app = properties(out / "application.properties")
+          assert app == {"app.name": source["app.name"], "app.environment": env,
+                         "server.port": source["server.port"], "logging.level.root": source["log.level"]}
+          doc = yaml.safe_load((out / "k8s-deployment.yaml").read_text())
+          assert (doc["apiVersion"], doc["kind"]) == ("apps/v1", "Deployment")
+          spec = doc["spec"]
+          assert spec["replicas"] == int(source["replicas"])
+          pod = spec["template"]
+          labels = {"app": source["app.name"] + "-" + env}
+          assert doc["metadata"]["name"] == labels["app"]
+          assert spec["selector"]["matchLabels"] == pod["metadata"]["labels"] == labels
+          container, = pod["spec"]["containers"]
+          assert container["image"] == source["image"]
+          assert container["ports"][0]["containerPort"] == int(source["server.port"])
+          assert {"name": "APP_ENVIRONMENT", "value": env} in container["env"]
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: config-${{ matrix.environment }}
+          path: build/${{ matrix.environment }}/
+          if-no-files-found: error
