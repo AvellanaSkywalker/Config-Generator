@@ -1,54 +1,90 @@
-name: Validar configuración
-on: [push, pull_request, workflow_dispatch]
+name: Configuration-as-Code v2
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
 permissions:
   contents: read
 jobs:
-  render:
-    runs-on: ubuntu-24.04
-    strategy:
-      matrix:
-        environment: [dev, staging, prod]
-    env:
-      TARGET: ${{ matrix.environment }}
+  validate:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-      - run: bash render.sh "$TARGET"
-      - name: Validar las salidas contra el ambiente
+      - name: Construir el generador
+        run: docker build -t ftl-config-generator .
+      - name: Renderizar y preparar configuraciones portables
+        env:
+          APP_SECRET_DB_PASSWORD: ${{ github.event_name == 'pull_request' && 'pr-fixture' || secrets.APP_SECRET_DB_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${APP_SECRET_DB_PASSWORD:?Configura el secreto del repositorio}"
+          mkdir -m 700 dist
+          render() {
+            docker run --rm --network none --user "$(id -u):$(id -g)" \
+              -e APP_SECRET_DB_PASSWORD -v "$PWD/dist:/app/dist" ftl-config-generator "$@"
+          }
+          for target in dev staging prod; do
+            render "$target"
+            # El artefacto Spring resolverá esta referencia al arrancar.
+            APP_SECRET_DB_PASSWORD='${APP_SECRET_DB_PASSWORD}' render "$target"
+            grep -Fxq 'spring.datasource.password=${APP_SECRET_DB_PASSWORD}' "dist/$target/application.properties"
+          done
+      - name: Comprobar correspondencia con cada ambiente
         run: |
           /usr/bin/python3 - <<'PY'
-          import os
           from pathlib import Path
           import yaml
 
-          env = os.environ["TARGET"]
           def properties(path):
               return dict(line.split("=", 1) for line in path.read_text().splitlines()
                           if line.strip() and not line.startswith("#"))
 
-          source = properties(Path("envs") / f"{env}.properties")
-          out = Path("build") / env
-          app = properties(out / "application.properties")
-          assert app == {"app.name": source["app.name"], "app.environment": env,
-                         "server.port": source["server.port"], "logging.level.root": source["log.level"]}
-          doc = yaml.safe_load((out / "k8s-deployment.yaml").read_text())
-          assert (doc["apiVersion"], doc["kind"]) == ("apps/v1", "Deployment")
-          spec = doc["spec"]
-          assert spec["replicas"] == int(source["replicas"])
-          pod = spec["template"]
-          labels = {"app": source["app.name"] + "-" + env}
-          assert doc["metadata"]["name"] == labels["app"]
-          assert spec["selector"]["matchLabels"] == pod["metadata"]["labels"] == labels
-          container, = pod["spec"]["containers"]
-          assert container["image"] == source["image"]
-          assert container["ports"][0]["containerPort"] == int(source["server.port"])
-          assert {"name": "APP_ENVIRONMENT", "value": env} in container["env"]
+          for env in ("dev", "staging", "prod"):
+              source = properties(Path("envs", env + ".properties"))
+              out = Path("dist", env)
+              app = properties(out / "application.properties")
+              assert app == {
+                  "app.name": source["app.name"], "app.environment": env,
+                  "server.port": source["server.port"], "logging.level.root": source["log.level"],
+                  "spring.datasource.password": "${APP_SECRET_DB_PASSWORD}",
+              }
+              doc = yaml.safe_load((out / "k8s-deployment.yaml").read_text())
+              spec = doc["spec"]
+              pod = spec["template"]
+              labels = {"app": source["app.name"] + "-" + env}
+              assert (doc["apiVersion"], doc["kind"]) == ("apps/v1", "Deployment")
+              assert doc["metadata"]["name"] == labels["app"]
+              assert spec["selector"]["matchLabels"] == pod["metadata"]["labels"] == labels
+              assert spec["replicas"] == int(source["replicas"])
+              container, = pod["spec"]["containers"]
+              assert container["image"] == source["image"]
+              assert container["ports"][0]["containerPort"] == int(source["server.port"])
+              assert {"name": "APP_ENVIRONMENT", "value": env} in container["env"]
           PY
-      - uses: actions/upload-artifact@v4
+      - name: Instalar kubeconform y validar Kubernetes 1.32
+        run: |
+          go install github.com/yannh/kubeconform/cmd/kubeconform@v0.6.7
+          "$(go env GOPATH)/bin/kubeconform" -strict -summary -kubernetes-version 1.32.0 dist/*/k8s-deployment.yaml
+      - name: Auditar producción con Trivy
+        uses: aquasecurity/trivy-action@0.33.1
         with:
-          name: config-${{ matrix.environment }}
-          path: build/${{ matrix.environment }}/
+          scan-type: config
+          scan-ref: dist/prod/k8s-deployment.yaml
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+      - name: Validar producción con el API server de Kind
+        if: github.event_name == 'push'
+        run: |
+          kind create cluster --name config-ci --wait 120s
+          kubectl --context kind-config-ci apply --dry-run=server -f dist/prod/k8s-deployment.yaml
+      - name: Publicar configuración de producción
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@v4
+        with:
+          name: config-prod-${{ github.sha }}-${{ github.run_attempt }}
+          path: dist/prod/
           if-no-files-found: error
+      - name: Eliminar clúster efímero
+        if: always() && github.event_name == 'push'
+        run: kind delete cluster --name config-ci

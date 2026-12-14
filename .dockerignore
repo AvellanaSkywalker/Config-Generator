@@ -1,0 +1,9 @@
+**
+!Dockerfile
+!render.sh
+!src/
+!src/RenderConfig.java
+!templates/
+!templates/*.ftl
+!envs/
+!envs/*.properties
